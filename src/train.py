@@ -3,7 +3,8 @@
 import time
 
 import pandas as pd
-from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_validate, train_test_split
+from sklearn.model_selection import (GridSearchCV, StratifiedKFold, StratifiedShuffleSplit, cross_validate,
+                                     train_test_split, validation_curve)
 
 from src.model import build_model, param_grid
 
@@ -60,7 +61,7 @@ def fold_scores(name, params, X, y, config):
     """
     settings = config["training"]
     metric = settings["refit_metric"]
-    model = build_model(name, config).set_params(**{f"model__{key}": value for key, value in params.items()})
+    model = selected_pipeline(name, params, config)
     scores = cross_validate(model, X, y, cv=cross_validation(config), scoring=[metric],
                             return_train_score=True, n_jobs=settings["n_jobs"])
     return pd.DataFrame({
@@ -69,6 +70,51 @@ def fold_scores(name, params, X, y, config):
         f"train_{metric}": scores[f"train_{metric}"],
         f"validation_{metric}": scores[f"test_{metric}"],
         "fit_seconds": scores["fit_time"],
+    })
+
+
+def selected_pipeline(name, params, config):
+    """Untrained pipeline of one model with given hyperparameters (names without the `model__` prefix)."""
+    return build_model(name, config).set_params(**{f"model__{key}": value for key, value in params.items()})
+
+
+def single_split_scores(selected, X, y, config, n_splits=10, validation_size=0.2):
+    """Validation score of each model on several single train/validation splits, the same splits for every model.
+
+    `selected` maps a model name to its hyperparameters. A single split gives one number; repeating it
+    shows how much that number would have changed with another random split.
+    Returns a DataFrame with one row per (model, split).
+    """
+    metric = config["training"]["refit_metric"]
+    splits = StratifiedShuffleSplit(n_splits=n_splits, test_size=validation_size, random_state=config["seed"])
+    rows = []
+    for name, params in selected.items():
+        scores = cross_validate(selected_pipeline(name, params, config), X, y, cv=splits, scoring=metric,
+                                n_jobs=config["training"]["n_jobs"])
+        rows += [{"model": name, "split": index + 1, f"validation_{metric}": score}
+                 for index, score in enumerate(scores["test_score"])]
+    return pd.DataFrame(rows)
+
+
+def validation_curve_scores(name, params, hyperparameter, values, X, y, config):
+    """Train and validation score of one model when a single hyperparameter varies, the others fixed.
+
+    Low values of both scores = underfitting (bias); a train score far above the validation
+    score = overfitting (variance). Returns one row per value with the mean and std over the folds.
+    """
+    metric = config["training"]["refit_metric"]
+    fixed = {key: value for key, value in params.items() if key != hyperparameter}
+    # The value in use is either a tuned hyperparameter or a fixed parameter of the configuration.
+    chosen = params.get(hyperparameter, (config["models"][name].get("params") or {}).get(hyperparameter))
+    train, validation = validation_curve(selected_pipeline(name, fixed, config), X, y,
+                                         param_name=f"model__{hyperparameter}", param_range=values,
+                                         cv=cross_validation(config), scoring=metric,
+                                         n_jobs=config["training"]["n_jobs"])
+    return pd.DataFrame({
+        "model": name, "hyperparameter": hyperparameter, "value": [str(value) for value in values],
+        "selected": [value == chosen for value in values],
+        "train": train.mean(axis=1), "train std": train.std(axis=1),
+        "validation": validation.mean(axis=1), "validation std": validation.std(axis=1),
     })
 
 

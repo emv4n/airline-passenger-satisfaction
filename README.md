@@ -54,13 +54,13 @@ This downloads the public Kaggle dataset (no Kaggle account needed) and copies `
 ## Train the models
 
 ```bash
-python main.py                                   # all models (about 10 minutes on 8 cores)
+python main.py                                   # all models (about 30 minutes on 8 cores)
 python main.py --models logistic_regression lda  # only some models
 ```
 
-`main.py` tunes each model of the course (logistic regression, KNN, LDA, QDA, decision tree,
-random forest, gradient boosting) with a grid search in 5-fold stratified cross-validation, evaluates
-the tuned models on the test set, and saves:
+`main.py` tunes each model of the course (logistic regression, KNN, LDA, QDA, decision tree, bagging,
+random forest, AdaBoost, gradient boosting, stacking) with a grid search in 5-fold stratified cross-validation,
+evaluates the tuned models on the test set, and saves:
 
 - `reports/results/model_results.csv`: chosen hyperparameters, cross-validation and test scores;
 - `reports/figures/13_*` to `15_*`: model comparison, ROC curves, confusion matrix of the best model;
@@ -95,15 +95,29 @@ selected model (notebook 02).
 | Model | Train F1 | Validation F1 (± std of the 5 folds) | Test F1 | Test accuracy | Test ROC-AUC |
 |---|---|---|---|---|---|
 | **Gradient boosting (selected)** | 0.967 | **0.9577** ± 0.0013 | 0.958 | 0.964 | 0.995 |
+| Stacking (logistic + KNN + boosting) | 0.976 | 0.9571 ± 0.0013 | 0.958 | 0.964 | 0.995 |
 | Random forest | 0.994 | 0.9554 ± 0.0020 | 0.957 | 0.963 | 0.994 |
+| Bagging | 1.000 | 0.9529 ± 0.0020 | 0.954 | 0.960 | 0.993 |
+| AdaBoost | 0.945 | 0.9430 ± 0.0018 | 0.946 | 0.953 | 0.992 |
 | Decision tree | 0.969 | 0.9409 ± 0.0017 | 0.943 | 0.950 | 0.971 |
 | KNN | 1.000 | 0.9215 ± 0.0024 | 0.925 | 0.935 | 0.981 |
 | Logistic regression | 0.890 | 0.8897 ± 0.0037 | 0.890 | 0.903 | 0.966 |
 | LDA | 0.886 | 0.8856 ± 0.0042 | 0.885 | 0.899 | 0.963 |
 | QDA | 0.871 | 0.8703 ± 0.0036 | 0.868 | 0.887 | 0.954 |
+| *Rule: online boarding 4–5 → satisfied* | – | *0.771* | *0.770* | *0.783* | – |
+| *Always "neutral or dissatisfied"* | – | *0.000* | *0.000* | *0.561* | – |
+
+The two last rows learn nothing: they show what a model has to beat (`reports/results/baselines.csv`).
 
 Why gradient boosting: it has the best validation F1, it beats the random forest on each of the five folds (by 0.0023 on
-average), and its train score is only 0.010 above its validation score, against 0.039 for the forest.
+average), and its train score is only 0.010 above its validation score, against 0.039 for the forest. Stacking is tied
+with it (+0.0005 for boosting on average, less than the fold-to-fold deviation), but it contains the boosting plus three
+other models and takes three times longer to train, so the simpler model is kept. On ten single 80/20 splits, the
+boosting score varies from 0.9548 to 0.9601: models are therefore always compared on the same five folds.
+
+![Validation score of the best models on each fold](reports/figures/27_fold_by_fold.png)
+
+![Validation curves of the hyperparameters](reports/figures/26_validation_curves.png)
 
 Main findings:
 
@@ -119,13 +133,17 @@ Main findings:
   limitation of the dataset.
 - Robustness (cross-validation F1 on the training set): wider grids bring nothing (0.9578 with 127 leaves, against
   0.9577 with 63, so the simpler model is kept), and removing the wifi flag costs 0.0018 (0.9559).
+- Ensembles of the course: averaging deep trees (bagging 0.953, random forest 0.955) reduces the variance of a single
+  tree (0.941); boosting small trees reduces their bias (AdaBoost 0.943, gradient boosting 0.958); stacking three models
+  adds nothing to gradient boosting alone.
 
 ## Notebooks
 
 - `notebooks/01_eda_feature_engineering.ipynb`: sample, data quality, train / validation / test split, exploration
   with figures, and the justification of each feature-engineering choice.
-- `notebooks/02_modeling_and_interpretation.ipynb`: ablation study, comparison of scalings, train / validation / test
-  scores, choice of the model, and interpretation (permutation importance, coefficients, a small tree, errors).
+- `notebooks/02_modeling_and_interpretation.ipynb`: ablation study, comparison of scalings, reference rules, validation
+  curves of the hyperparameters, train / validation / test scores, one split against five folds, choice of the model,
+  and interpretation (permutation importance, coefficients, a small tree, errors).
 - `notebooks/03_wifi_pattern.ipynb`: who the passengers with a wifi rating of 0 are, and why their 99.7 %
   satisfaction looks like a survey artifact.
 
@@ -141,9 +159,9 @@ Open them with `jupyter notebook`. The figures are also saved in `reports/figure
 | `configs/config_wide.yaml`, `configs/config_nowifi.yaml` | Robustness experiments |
 | `src/data.py` | Dataset download and loading |
 | `src/preprocessing.py` | Feature engineering and representation pipeline |
-| `src/model.py` | Model definitions and hyperparameter grids |
-| `src/train.py` | Cross-validated hyperparameter search |
-| `src/evaluate.py` | Metrics, comparison figures, permutation importance |
+| `src/model.py` | Model definitions (stacking included), hyperparameter grids, reference rule |
+| `src/train.py` | Cross-validated hyperparameter search, fold scores, single splits, validation curves |
+| `src/evaluate.py` | Metrics, reference baselines, comparison figures, permutation importance |
 | `src/visualization.py` | Plotting functions of the exploratory analysis |
 | `src/utils.py` | Configuration loading and paths |
 | `data/samples/` | Example passengers for `test.py` |

@@ -82,7 +82,8 @@ training:
   # cross-validated and refit on the whole training set like the other models.
   knn_search_sample: 20000
 
-# Models of the course (KNN, logistic regression, LDA/QDA, trees and ensembles).
+# Models of the course (KNN, logistic regression, LDA/QDA, trees and the ensembles: bagging,
+# random forest, AdaBoost, gradient boosting, stacking).
 # `params` are fixed, `grid` is the hyperparameter search space.
 models:
   logistic_regression:
@@ -107,14 +108,37 @@ models:
     grid:
       max_depth: [4, 8, 12, 16]
       min_samples_leaf: [1, 20, 100]
+  bagging:
+    # Bootstrap, fit a full-depth tree on each sample, aggregate the votes. oob_score gives the
+    # out-of-bag accuracy: each passenger is predicted only by the trees that did not see it.
+    params: {n_estimators: 100, oob_score: true, n_jobs: 1}
+    grid:
+      max_samples: [0.5, 1.0]
   random_forest:
     params: {n_estimators: 150, n_jobs: 1}
     grid:
       max_depth: [12, 20]
       max_features: [sqrt, 0.5]
       min_samples_leaf: [1, 5]
+  adaboost:
+    # Weighted vote of small trees fitted one after the other on reweighted passengers;
+    # depth 1 = the decision stumps of the course.
+    params: {n_estimators: 300}
+    grid:
+      estimator__max_depth: [1, 2, 3]
+      learning_rate: [0.5, 1.0]
   gradient_boosting:
     params: {max_iter: 300}
     grid:
       learning_rate: [0.05, 0.1]
       max_leaf_nodes: [15, 31, 63]
+  stacking:
+    # Three model families (linear, neighbours, boosted trees) combined by a logistic regression
+    # trained on out-of-fold predictions (inner 5-fold cross-validation). Each base model keeps the
+    # setting chosen by its own grid search above (reports/results/model_results.csv); nothing is tuned here.
+    bases:
+      logistic_regression: {C: 100}
+      knn: {n_neighbors: 11, weights: distance}
+      gradient_boosting: {learning_rate: 0.05, max_leaf_nodes: 63}
+    params: {cv: 5}
+    grid: {}

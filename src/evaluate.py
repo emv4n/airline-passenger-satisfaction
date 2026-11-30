@@ -1,14 +1,21 @@
-"""Evaluation: test-set metrics, comparison figures and permutation importance."""
+"""Evaluation: test-set metrics, reference baselines, comparison figures and permutation importance."""
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+from sklearn.dummy import DummyClassifier
 from sklearn.inspection import permutation_importance
-from sklearn.metrics import (ConfusionMatrixDisplay, RocCurveDisplay, accuracy_score, f1_score,
+from sklearn.metrics import (ConfusionMatrixDisplay, RocCurveDisplay, accuracy_score, f1_score, make_scorer,
                              precision_score, recall_score, roc_auc_score)
+from sklearn.model_selection import cross_validate
 
+from src.model import RuleClassifier
+from src.train import cross_validation
 from src.visualization import SPLIT_COLORS, TARGET_NAMES, save_figure
+
+# Categorical colours, always in this order (checked for colour-blind separation on a white background).
+MODEL_COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]
 
 
 def classification_metrics(model, X, y):
@@ -75,12 +82,138 @@ def plot_train_validation_test(summary, metric, figures_dir=None):
     for name, marker, shift in (("train", "o", 0.2), ("validation", "s", 0), ("test", "D", -0.2)):
         ax.scatter(ordered[name], rows + shift, s=60, marker=marker, color=SPLIT_COLORS[name], edgecolor="white",
                    linewidth=1.2, label=name, zorder=3)
-    ax.set_yticks(rows, [name.replace("_", " ") for name in ordered.index])
-    label = metric.replace("_", " ").upper()
-    ax.set(xlabel=f"{label} score", title=f"Train, validation and test {label} of each model")
+    ax.set_yticks(rows, [label(name) for name in ordered.index])
+    metric_name = metric.replace("_", " ").upper()
+    ax.set(xlabel=f"{metric_name} score", title=f"Train, validation and test {metric_name} of each model")
     ax.legend(loc="lower right")
     sns.despine(ax=ax)
     save_figure(fig, figures_dir, "24_train_validation_test")
+    return fig
+
+
+def baseline_table(X_train, y_train, X_test, y_test, config):
+    """Scores reached without a trained model: always answering "dissatisfied", and single-question rules.
+
+    The rules are measured on the same 5 validation folds as the models (nothing is learned, so the
+    training part of each fold is not used) and on the test set.
+    """
+    baselines = {
+        "always 'neutral or dissatisfied'": DummyClassifier(strategy="most_frequent"),
+        "business travel -> satisfied": RuleClassifier("type_of_travel", value="Business travel"),
+        "online boarding rated 4 or 5 -> satisfied": RuleClassifier("online_boarding", minimum=4),
+    }
+    scoring = {"accuracy": "accuracy", "f1": make_scorer(f1_score, zero_division=0)}
+    rows = {}
+    for name, baseline in baselines.items():
+        scores = cross_validate(baseline, X_train, y_train, cv=cross_validation(config), scoring=scoring)
+        predicted = baseline.fit(X_train, y_train).predict(X_test)
+        rows[name] = {"validation accuracy": scores["test_accuracy"].mean(), "validation f1": scores["test_f1"].mean(),
+                      "test accuracy": accuracy_score(y_test, predicted),
+                      "test f1": f1_score(y_test, predicted, zero_division=0)}
+    return pd.DataFrame(rows).T
+
+
+def label(name):
+    """Readable model name for the figures."""
+    return (name.replace("_", " ").replace("knn", "KNN").replace("lda", "LDA").replace("qda", "QDA")
+            .replace("adaboost", "AdaBoost"))
+
+
+def plot_single_split(single, folds, models, metric, figures_dir=None):
+    """Left: score of each model on repeated single splits, against its 5-fold mean.
+    Right: difference between the first two models on the same split."""
+    column = f"validation_{metric}"
+    fig, (left, right) = plt.subplots(1, 2, figsize=(11, 3.6), gridspec_kw={"width_ratios": [3, 2]})
+    rows = np.arange(len(models))[::-1]
+    for row, name, color in zip(rows, models, MODEL_COLORS):
+        scores = single.loc[single["model"] == name, column]
+        left.scatter(scores, np.full(len(scores), row + 0.12), s=46, color=color, alpha=0.85, edgecolor="white",
+                     linewidth=1, zorder=3, label="one 80/20 split" if row == rows[0] else None)
+        fold_mean = folds.loc[folds["model"] == name, column].mean()
+        left.scatter([fold_mean], [row - 0.18], s=90, marker="D", color="#4a4a48", edgecolor="white", linewidth=1.2,
+                     zorder=3, label="mean of the 5 folds" if row == rows[0] else None)
+    left.set_yticks(rows, [label(name) for name in models])
+    left.set_ylim(rows.min() - 0.6, rows.max() + 0.6)
+    left.set(xlabel=f"validation {metric.upper()}", title="One split gives one of these numbers")
+    left.legend(loc="lower right", fontsize=8)
+
+    first, second = models[0], models[1]
+    by_split = single.pivot(index="split", columns="model", values=column)
+    difference = by_split[first] - by_split[second]
+    right.axvline(0, color="#4a4a48", linewidth=1)
+    right.scatter(difference, np.zeros(len(difference)), s=46, color=MODEL_COLORS[0], alpha=0.85,
+                  edgecolor="white", linewidth=1, zorder=3)
+    right.set_yticks([])
+    right.set(xlabel=f"{label(first)} minus {label(second)} on the same split",
+              title=f"Paired difference ({int((difference > 0).sum())} of {len(difference)} splits above 0)")
+    right.set_xlim(min(-0.001, difference.min() * 1.3), difference.max() * 1.3)
+    for ax in (left, right):
+        sns.despine(ax=ax, left=ax is right)
+    fig.tight_layout()
+    save_figure(fig, figures_dir, "25_single_split_vs_cv")
+    return fig
+
+
+def plot_validation_curves(curves, figures_dir=None):
+    """One panel per (model, hyperparameter): train and validation score when this hyperparameter varies."""
+    panels = list(curves.groupby(["model", "hyperparameter"], sort=False))
+    columns = 4
+    lines = int(np.ceil(len(panels) / columns))
+    fig, axes = plt.subplots(lines, columns, figsize=(4 * columns, 3.2 * lines))
+    axes = axes.ravel()
+    for ax, ((name, hyperparameter), curve) in zip(axes, panels):
+        positions = np.arange(len(curve))
+        for split in ("train", "validation"):
+            ax.plot(positions, curve[split], marker="o", markersize=5, linewidth=2, color=SPLIT_COLORS[split],
+                    label=split)
+            ax.fill_between(positions, curve[split] - curve[f"{split} std"], curve[split] + curve[f"{split} std"],
+                            color=SPLIT_COLORS[split], alpha=0.15, linewidth=0)
+        chosen = positions[curve["selected"].to_numpy()]
+        for position in chosen:
+            ax.axvline(position, color="#4a4a48", linestyle="--", linewidth=1)
+        ax.set_xticks(positions, curve["value"], fontsize=8)
+        ax.set_title(f"{label(name)}: {hyperparameter.replace('estimator__', 'tree ')}", fontsize=10)
+        ax.tick_params(axis="y", labelsize=8)
+        sns.despine(ax=ax)
+    for ax in axes[len(panels):]:
+        ax.axis("off")
+    handles, names = axes[0].get_legend_handles_labels()
+    handles.append(plt.Line2D([], [], color="#4a4a48", linestyle="--", linewidth=1))
+    names.append("selected value")
+    axes[-1].legend(handles, names, loc="center", frameon=False)
+    fig.suptitle("F1-score on the training folds and on the validation fold when one hyperparameter varies")
+    fig.tight_layout()
+    save_figure(fig, figures_dir, "26_validation_curves")
+    return fig
+
+
+def plot_fold_by_fold(folds, models, metric, figures_dir=None):
+    """Validation score of a few models on each of the 5 folds: lines that never cross = a consistent ranking."""
+    column = f"validation_{metric}"
+    fig, ax = plt.subplots(figsize=(8, 4.2))
+    last_fold = folds["fold"].max()
+    ends = {}
+    for name, color in zip(models, MODEL_COLORS):
+        scores = folds[folds["model"] == name].sort_values("fold")
+        ax.plot(scores["fold"], scores[column], marker="o", markersize=7, linewidth=2, color=color,
+                markeredgecolor="white", label=label(name))
+        ends[name] = scores[column].iloc[-1]
+    # Direct labels at the end of each line, pushed apart when two lines end at almost the same score.
+    low, high = ax.get_ylim()
+    gap, previous = 0.06 * (high - low), -np.inf
+    for name, value in sorted(ends.items(), key=lambda item: item[1]):
+        position = max(value, previous + gap)
+        ax.annotate(label(name), (last_fold, value), xytext=(last_fold + 0.12, position), textcoords="data",
+                    va="center", fontsize=9, color="#2b2b2a")
+        previous = position
+    ax.set_xticks(range(1, folds["fold"].max() + 1))
+    ax.set_xlim(0.7, folds["fold"].max() + 1.2)
+    ax.set(xlabel="cross-validation fold", ylabel=f"validation {metric.upper()}",
+           title="Validation score of the best models on each fold")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), fontsize=8, ncols=len(models), frameon=False)
+    sns.despine(ax=ax)
+    fig.tight_layout()
+    save_figure(fig, figures_dir, "27_fold_by_fold")
     return fig
 
 
